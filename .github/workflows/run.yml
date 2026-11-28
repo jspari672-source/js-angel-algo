@@ -1,0 +1,40 @@
+name: JS Angel One Live Options
+
+on:
+  schedule:
+    - cron: '*/5 * * * 1-5'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  run-angel:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Install dependencies
+        run: pip install smartapi-python pyotp logzero websocket-client pandas requests
+
+      - name: Run Angel One Bot
+        env:
+          ANGEL_API_KEY: ${{ secrets.ANGEL_API_KEY }}
+          ANGEL_CLIENT_ID: ${{ secrets.ANGEL_CLIENT_ID }}
+          ANGEL_PIN: ${{ secrets.ANGEL_PIN }}
+          ANGEL_TOTP: ${{ secrets.ANGEL_TOTP }}
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+        run: python algo.py
+
+      - name: Save State
+        run: |
+          git config user.name "JS Angel Bot"
+          git config user.email "bot@users.noreply.github.com"
+          git add angel_state.json
+          git diff --staged --quiet || (git commit -m "Update state" && git pull --rebase origin main && git push)
