@@ -13,11 +13,11 @@ CFG = {
     "client_id": os.environ["ANGEL_CLIENT_ID"],
     "pin": os.environ["ANGEL_PIN"],
     "totp_secret": os.environ["ANGEL_TOTP"],
-    "telegram_token": os.environ["TELEGRAM_TOKEN"],
+    "telegram_token": "9204729082:AAH4P9Zw-WkJquhs52n_3kg8XWC_G2SXiaY",
     "telegram_chat_id": "8614440597",
     "sl_pct": 0.15,        # 15% Option Stop-Loss
     "target_pct": 0.30,    # 30% Option Target
-    "state_file": "angel_state.json",
+    "state_file": "angel_state_v2.json",
 }
 
 IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
