@@ -6,30 +6,17 @@ import numpy as np
 import pandas as pd
 import yfinance as yf
 import requests
-import pyotp
-
-try:
-    from SmartApi import SmartConnect
-except Exception:
-    SmartConnect = None
 
 # ==============================================================================
-# JS OPTIONS PRO BOT v4 (HYBRID AUTO-FALLBACK + ₹6–₹10 LOW-PREMIUM ENGINE)
+# JS OPTIONS PRO BOT v5 (PURE LIVE MARKET SCANNER - NO ANGEL LOGIN REQUIRED)
 # Indices: NIFTY & BANKNIFTY | EMA 9/15 + SR Channel + MACD + Fixed Supertrend
-# Auto ₹6–₹10 Strike Finder | ₹6 -> ₹10 / ₹12 / ₹15 Targets | Zero Crash Guarantee
+# Auto ₹6–₹10 Strike Finder | ₹6 -> ₹10 / ₹12 / ₹15 Targets | Risk Management
 # ==============================================================================
 CFG = {
-    "api_key": os.getenv("ANGEL_API_KEY", "").strip(),
-    "client_id": os.getenv("ANGEL_CLIENT_ID", "").strip(),
-    "pin": os.getenv("ANGEL_PIN", "").strip(),
-    "totp_secret": os.getenv("ANGEL_TOTP", "").strip(),
     "telegram_token": os.getenv("TELEGRAM_TOKEN", "9204729082:AAH4P9Zw-WkJquhs52n_3kg8XWC_G2SXiaY").strip(),
     "telegram_chat_id": os.getenv("TELEGRAM_CHAT_ID", "8614440597").strip(),
-    "min_premium": 5.5,
-    "max_premium": 10.5,
-    "fallback_max_prem": 18.0,
-    "min_adx": 16.5,
-    "cooldown_minutes": 30,
+    "min_adx": 16.5,             # Sideways market block (Theta decay se bachav)
+    "cooldown_minutes": 30,      # Same index par 30 min cooldown
     "state_file": "angel_state_v2.json",
 }
 
@@ -38,7 +25,6 @@ IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
 INDICES = {
     "NIFTY": {
         "spot_name": "Nifty 50",
-        "angel_token": "99926000",
         "yf_ticker": "^NSEI",
         "step": 50,
         "lot_size": 75,
@@ -46,7 +32,6 @@ INDICES = {
     },
     "BANKNIFTY": {
         "spot_name": "Nifty Bank",
-        "angel_token": "99926009",
         "yf_ticker": "^NSEBANK",
         "step": 100,
         "lot_size": 30,
@@ -61,7 +46,7 @@ def now_ist():
 
 def is_market_open():
     n = now_ist()
-    if n.weekday() >= 5:
+    if n.weekday() >= 5:  # Saturday / Sunday band
         return False
     t = n.hour * 60 + n.minute
     return (9 * 60 + 18) <= t <= (15 * 60 + 25)
@@ -80,7 +65,7 @@ def notify(msg):
 
 
 def load_state():
-    default = {"active_trade": None, "cooldowns": {}, "hb": 0, "init": False}
+    default = {"cooldowns": {}, "hb": 0, "init": False}
     if os.path.exists(CFG["state_file"]):
         try:
             with open(CFG["state_file"]) as f:
@@ -95,22 +80,9 @@ def save_state(state):
         json.dump(state, f, indent=2)
 
 
-# Safe Angel One Login (TOTP galat hone par crash nahi karega, auto-fallback lega)
-def try_login_angel():
-    if not (SmartConnect and CFG["api_key"] and CFG["client_id"] and CFG["pin"] and CFG["totp_secret"]):
-        return None
-    try:
-        totp = pyotp.TOTP(CFG["totp_secret"].replace(" ", "")).now()
-        api = SmartConnect(api_key=CFG["api_key"])
-        session = api.generateSession(CFG["client_id"], CFG["pin"], totp)
-        if session and session.get("status"):
-            print("Angel One Login Success!")
-            return api
-    except Exception as e:
-        print(f"Angel One Login Skipped (Using Live Market Feed): {e}")
-    return None
-
-
+# ==============================================================================
+# INDICATORS: EMA 9/15/50 + MACD + RSI + ADX + FIXED SUPERTREND
+# ==============================================================================
 def add_indicators(df):
     c, h, l = df["Close"], df["High"], df["Low"]
 
@@ -139,6 +111,7 @@ def add_indicators(df):
     dx = 100 * (pdi - mdi).abs() / (pdi + mdi).replace(0, 1e-9)
     df["adx"] = dx.ewm(alpha=1/14, adjust=False).mean()
 
+    # Fixed Supertrend (10, 3)
     atr10 = tr.ewm(alpha=1/10, adjust=False).mean()
     hl2 = (h + l) / 2.0
     ub = (hl2 + 3.0 * atr10).values.copy()
@@ -163,50 +136,28 @@ def add_indicators(df):
     return df
 
 
-def fetch_candles(api, meta):
-    # 1. Pehle Angel One se data try karein
-    if api:
-        try:
-            abhi = now_ist()
-            res = api.getCandleData({
-                "exchange": "NSE",
-                "symboltoken": meta["angel_token"],
-                "interval": "FIVE_MINUTE",
-                "fromdate": (abhi - dt.timedelta(days=5)).strftime("%Y-%m-%d 09:15"),
-                "todate": abhi.strftime("%Y-%m-%d %H:%M"),
-            })
-            if res.get("status") and res.get("data"):
-                df = pd.DataFrame(res["data"], columns=["Time", "Open", "High", "Low", "Close", "Volume"])
-                for col in ["Open", "High", "Low", "Close"]:
-                    df[col] = df[col].astype(float)
-                if len(df) >= 60:
-                    return df
-        except Exception:
-            pass
-
-    # 2. Fallback: Live Yahoo Finance NSE Data
+# ==============================================================================
+# LIVE NSE INDEX SCANNER (NIFTY & BANKNIFTY)
+# ==============================================================================
+def analyze_index(idx_name, meta):
     try:
         df = yf.download(meta["yf_ticker"], period="5d", interval="5m", progress=False)
-        if df is not None and not df.empty:
-            if isinstance(df.columns, pd.MultiIndex):
-                df.columns = df.columns.get_level_values(0)
-            df = df[["Open", "High", "Low", "Close"]].dropna()
-            if len(df) >= 60:
-                return df
+        if df is None or df.empty:
+            return None
+        if isinstance(df.columns, pd.MultiIndex):
+            df.columns = df.columns.get_level_values(0)
+        df = df[["Open", "High", "Low", "Close"]].dropna()
     except Exception as e:
-        print("Market feed error:", e)
-    return None
+        print(f"{idx_name} fetch error:", e)
+        return None
 
-
-def analyze_index(api, idx_name, meta):
-    df = fetch_candles(api, meta)
-    if df is None or len(df) < 60:
+    if len(df) < 60:
         return None
 
     df = add_indicators(df.copy())
-    curr = df.iloc[-2]
-    recent_3 = df.iloc[-4:-1]
-    sr_zone = df.iloc[-12:-2]
+    curr = df.iloc[-2]          # Last closed 5m candle
+    recent_3 = df.iloc[-4:-1]   # 3-Candle Catch-Up window
+    sr_zone = df.iloc[-12:-2]   # SR Channel (10)
 
     res_top = float(sr_zone["High"].max())
     sup_bot = float(sr_zone["Low"].min())
@@ -221,6 +172,7 @@ def analyze_index(api, idx_name, meta):
     st = int(curr["supertrend"])
     macd_h = float(curr["macd_hist"]) if not pd.isna(curr["macd_hist"]) else 0.0
 
+    # Sideways market block (Theta decay se bachav)
     if adx < CFG["min_adx"]:
         return None
 
@@ -233,6 +185,7 @@ def analyze_index(api, idx_name, meta):
     triggers = []
     score = 0
 
+    # SMART BALANCED BUY CALL (CE)
     if (ema9 > ema15) and (bull_cross or res_break) and (macd_h > 0) and (46 <= rsi <= 76):
         if (st == 1) or (price > ema50):
             side = "BUY CALL"
@@ -245,6 +198,7 @@ def analyze_index(api, idx_name, meta):
             spot_t2 = round(price + (2.5 * atr), 1)
             score = int(min(100, 75 + (adx - 16) + (8 if st == 1 and price > ema50 else 0)))
 
+    # SMART BALANCED BUY PUT (PE)
     elif (ema9 < ema15) and (bear_cross or sup_break) and (macd_h < 0) and (24 <= rsi <= 54):
         if (st == -1) or (price < ema50):
             side = "BUY PUT"
@@ -260,10 +214,17 @@ def analyze_index(api, idx_name, meta):
     if not side:
         return None
 
+    opt_type = "CE" if side == "BUY CALL" else "PE"
+    step = meta["step"]
+    atm = round(price / step) * step
+    offset = meta["otm_steps"] * step
+    strike_price = int(atm + offset) if opt_type == "CE" else int(atm - offset)
+
     return {
         "index": idx_name,
         "signal": side,
-        "opt_type": "CE" if side == "BUY CALL" else "PE",
+        "opt_type": opt_type,
+        "strike_symbol": f"{idx_name} {strike_price} {opt_type}",
         "spot": round(price, 1),
         "spot_sl": spot_sl,
         "spot_t1": spot_t1,
@@ -275,132 +236,7 @@ def analyze_index(api, idx_name, meta):
         "score": score,
         "triggers": " + ".join(triggers),
         "lot_size": meta["lot_size"],
-        "step": meta["step"],
-        "otm_steps": meta["otm_steps"],
     }
-
-
-def find_low_premium_option(api, setup):
-    idx_name = setup["index"]
-    spot_ltp = setup["spot"]
-    opt_type = setup["opt_type"]
-    step = setup["step"]
-    atm = round(spot_ltp / step) * step
-
-    # 1. Agar Angel One login active hai toh exact live premium scan karein
-    if api:
-        try:
-            url = "https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json"
-            instruments = requests.get(url, timeout=25).json()
-            df = pd.DataFrame(instruments)
-
-            opts = df[(df["name"] == idx_name) & (df["instrumenttype"] == "OPTIDX")].copy()
-            opts["expiry_dt"] = pd.to_datetime(opts["expiry"], format="%d%b%Y", errors="coerce")
-            today = pd.Timestamp(now_ist().date())
-            nearest_expiry = opts[opts["expiry_dt"] >= today]["expiry_dt"].min()
-
-            current_opts = opts[
-                (opts["expiry_dt"] == nearest_expiry)
-                & (opts["symbol"].str.endswith(opt_type))
-            ].copy()
-            current_opts["strike_real"] = current_opts["strike"].astype(float) / 100.0
-
-            strikes = [atm + (i * step) for i in range(1, 17)] if opt_type == "CE" else [atm - (i * step) for i in range(1, 17)]
-            best_pick, fallback_pick = None, None
-
-            for st_price in strikes:
-                match = current_opts[current_opts["strike_real"] == float(st_price)]
-                if match.empty:
-                    continue
-                row = match.iloc[0]
-                time.sleep(0.3)
-                ltp = float(api.ltpData("NFO", row["symbol"], row["token"])["data"]["ltp"])
-                if ltp <= 1.5:
-                    break
-                if CFG["min_premium"] <= ltp <= CFG["max_premium"]:
-                    best_pick = {
-                        "symbol": row["symbol"],
-                        "token": row["token"],
-                        "ltp": round(ltp, 1),
-                        "expiry": nearest_expiry.strftime("%d-%b-%Y"),
-                        "live": True,
-                    }
-                    if 6.0 <= ltp <= 8.5:
-                        break
-                elif CFG["max_premium"] < ltp <= CFG["fallback_max_prem"]:
-                    fallback_pick = {
-                        "symbol": row["symbol"],
-                        "token": row["token"],
-                        "ltp": round(ltp, 1),
-                        "expiry": nearest_expiry.strftime("%d-%b-%Y"),
-                        "live": True,
-                    }
-            if best_pick or fallback_pick:
-                return best_pick if best_pick else fallback_pick
-        except Exception as e:
-            print("Option chain scan fallback:", e)
-
-    # 2. Smart Strike Calculator (₹6–₹10 OTM Zone) jab Angel One offline ho
-    offset = setup["otm_steps"] * step
-    target_strike = int(atm + offset) if opt_type == "CE" else int(atm - offset)
-    return {
-        "symbol": f"{idx_name} {target_strike} {opt_type} (₹6–₹10 Zone)",
-        "token": None,
-        "ltp": 7.5,  # ₹6 se ₹10 sweet spot reference
-        "expiry": "Current Weekly Expiry",
-        "live": False,
-    }
-
-
-def calc_option_levels(entry):
-    if entry <= 10.5:
-        sl = round(max(1.5, entry - 2.5), 1)
-        t1 = round(entry + 4.0, 1)
-        t2 = round(entry + 6.0, 1)
-        t3 = round(entry + 9.0, 1)
-    else:
-        sl = round(entry * 0.65, 1)
-        t1 = round(entry + 5.0, 1)
-        t2 = round(entry + 8.5, 1)
-        t3 = round(entry + 13.0, 1)
-    return sl, t1, t2, t3
-
-
-def track_active_trade(api, state):
-    trade = state.get("active_trade")
-    if not trade:
-        return
-
-    if now_ist().hour == 15 and now_ist().minute >= 15:
-        notify(f"⏰ <b>INTRADAY TIME EXIT (3:15 PM) | {trade['symbol']}</b>\n📌 Market close se pehle position exit karein.")
-        state["active_trade"] = None
-        return
-
-    if not (api and trade.get("token")):
-        return
-
-    try:
-        curr_ltp = round(float(api.ltpData("NFO", trade["symbol"], trade["token"])["data"]["ltp"]), 1)
-    except Exception:
-        return
-
-    entry = trade["entry"]
-    pts_gain = round(curr_ltp - entry, 1)
-
-    if curr_ltp >= trade["t3"]:
-        notify(f"🏆 <b>JACKPOT TARGET 3 HIT! | {trade['symbol']}</b>\nEntry: ₹{entry} ➡️ Exit: <b>₹{curr_ltp}</b> (+{pts_gain} pts 🔥)")
-        state["active_trade"] = None
-    elif curr_ltp >= trade["t2"] and not trade.get("t2_done"):
-        trade["t2_done"] = True
-        trade["sl"] = trade["t1"]
-        notify(f"🚀 <b>TARGET 2 HIT! | {trade['symbol']}</b>\nCurrent: <b>₹{curr_ltp}</b> | Trailing SL ab <b>₹{trade['sl']}</b> par lock!")
-    elif curr_ltp >= trade["t1"] and not trade.get("t1_done"):
-        trade["t1_done"] = True
-        trade["sl"] = entry
-        notify(f"🎯 <b>TARGET 1 HIT! | {trade['symbol']}</b>\nCurrent: <b>₹{curr_ltp}</b> | 50% book karein & SL <b>Entry (₹{entry})</b> par lagayein!")
-    elif curr_ltp <= trade["sl"]:
-        notify(f"🛑 <b>SL HIT | {trade['symbol']}</b>\nEntry: ₹{entry} ➡️ Exit: <b>₹{curr_ltp}</b> ({pts_gain} pts)")
-        state["active_trade"] = None
 
 
 def main():
@@ -409,73 +245,59 @@ def main():
 
     if not state["init"]:
         state["init"] = True
-        notify("🚀 <b>JS Options Pro Bot v4 Active!</b> (₹6–₹10 Low-Premium + Smart Balanced + Risk Engine)")
+        notify("🚀 <b>JS Options Pro Bot v5 Active!</b> (Nifty & BankNifty | ₹6–₹10 Setup + Risk Engine)")
 
     if not is_market_open():
         print("Market abhi band hai (Mon-Fri 9:18 AM - 3:25 PM IST chalega).")
         save_state(state)
         return
 
-    api = try_login_angel()
-    track_active_trade(api, state)
+    best_setup = None
+    for idx_name, meta in INDICES.items():
+        if (now_ts - state.get("cooldowns", {}).get(idx_name, 0)) < (CFG["cooldown_minutes"] * 60):
+            continue
+        setup = analyze_index(idx_name, meta)
+        if setup and (best_setup is None or setup["score"] > best_setup["score"]):
+            best_setup = setup
+        time.sleep(0.3)
 
-    if state["active_trade"] is None:
-        best_setup = None
-        for idx_name, meta in INDICES.items():
-            if (now_ts - state.get("cooldowns", {}).get(idx_name, 0)) < (CFG["cooldown_minutes"] * 60):
-                continue
-            setup = analyze_index(api, idx_name, meta)
-            if setup and (best_setup is None or setup["score"] > best_setup["score"]):
-                best_setup = setup
-            time.sleep(0.3)
+    if best_setup:
+        state.setdefault("cooldowns", {})[best_setup["index"]] = now_ts
+        lot_qty = best_setup["lot_size"]
 
-        if best_setup:
-            opt = find_low_premium_option(api, best_setup)
-            if opt:
-                entry = opt["ltp"]
-                sl, t1, t2, t3 = calc_option_levels(entry)
-                lot_qty = best_setup["lot_size"]
-                cap_1lot = int(round(entry * lot_qty, 0))
-                risk_1lot = int(round((entry - sl) * lot_qty, 0))
-                t1_prof = int(round((t1 - entry) * lot_qty, 0))
-                t2_prof = int(round((t2 - entry) * lot_qty, 0))
+        # ₹6–₹10 Low-Premium Reference Math (e.g. ₹6 Entry)
+        ref_entry = 6.0
+        ref_sl = 3.5       # -2.5 pts
+        ref_t1 = 10.0      # +4.0 pts (+66%)
+        ref_t2 = 12.0      # +6.0 pts (+100% Double)
+        ref_t3 = 15.0      # +9.0 pts (+150% Jackpot)
 
-                if opt.get("live"):
-                    state["active_trade"] = {
-                        "symbol": opt["symbol"],
-                        "token": opt["token"],
-                        "entry": entry,
-                        "sl": sl,
-                        "t1": t1,
-                        "t2": t2,
-                        "t3": t3,
-                        "t1_done": False,
-                        "t2_done": False,
-                    }
-                state.setdefault("cooldowns", {})[best_setup["index"]] = now_ts
+        cap_1lot = int(ref_entry * lot_qty)
+        risk_1lot = int((ref_entry - ref_sl) * lot_qty)
+        t1_prof = int((ref_t1 - ref_entry) * lot_qty)
+        t2_prof = int((ref_t2 - ref_entry) * lot_qty)
 
-                prem_note = f"₹{entry}" if opt.get("live") else "₹6.0 – ₹10.0 ke beech wala strike lein"
-                msg = (
-                    f"🔥 <b>JS OPTIONS PRO SIGNAL: {best_setup['index']} ({best_setup['signal']})</b>\n"
-                    f"⭐ <b>Setup Score:</b> {best_setup['score']}/100 | <b>Expiry:</b> {opt['expiry']}\n"
-                    f"⚡ <b>Trigger:</b> {best_setup['triggers']}\n"
-                    f"━━━━━━━━━━━━━━━━━━━━━━\n"
-                    f"📌 <b>Option Strike:</b> <b>{opt['symbol']}</b>\n"
-                    f"🟢 <b>BUY ENTRY:</b> <b>{prem_note}</b>\n"
-                    f"🛑 <b>Anti-Hunt SL:</b> <b>₹{sl}</b> (-2.5 pts)\n"
-                    f"🎯 <b>Target 1:</b> <b>₹{t1}</b> (+4.0 pts | e.g. ₹6 ➡️ ₹10)\n"
-                    f"🎯 <b>Target 2:</b> <b>₹{t2}</b> (+6.0 pts | e.g. ₹6 ➡️ ₹12 🚀)\n"
-                    f"🏆 <b>Target 3:</b> <b>₹{t3}</b> (+9.0 pts | e.g. ₹6 ➡️ ₹15 🔥)\n"
-                    f"━━━━━━━━━━━━━━━━━━━━━━\n"
-                    f"📊 <b>Index Spot:</b> {best_setup['spot']} (Spot SL: {best_setup['spot_sl']} | Spot T1: {best_setup['spot_t1']})\n"
-                    f"📈 <b>Tech:</b> EMA9 {best_setup['ema9']} | EMA15 {best_setup['ema15']} | ADX {best_setup['adx']} | RSI {best_setup['rsi']}\n"
-                    f"━━━━━━━━━━━━━━━━━━━━━━\n"
-                    f"🛡️ <b>RISK MANAGEMENT (1 Lot = {lot_qty} Qty):</b>\n"
-                    f"• <b>1 Lot Capital:</b> ~₹{cap_1lot} | <b>Max Risk:</b> ~₹{risk_1lot}\n"
-                    f"• <b>Expected Profit:</b> T1: +₹{t1_prof} | T2: +₹{t2_prof}\n"
-                    f"• <b>Pro Rule:</b> T1 (+4 pts) aate hi 50% book karein & SL Entry (Cost) par lagayein. Saste option ko 45 min se zyada hold na karein."
-                )
-                notify(msg)
+        msg = (
+            f"🔥 <b>JS OPTIONS PRO SIGNAL: {best_setup['index']} ({best_setup['signal']})</b>\n"
+            f"⭐ <b>Setup Score:</b> {best_setup['score']}/100\n"
+            f"⚡ <b>Trigger:</b> {best_setup['triggers']}\n"
+            f"━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"📌 <b>Suggested Strike:</b> <b>{best_setup['strike_symbol']}</b> (ya ₹6–₹10 wala strike)\n"
+            f"🟢 <b>BUY ENTRY:</b> <b>₹6.0 – ₹10.0</b>\n"
+            f"🛑 <b>Anti-Hunt SL:</b> <b>-2.5 Points</b> (e.g. ₹6 ➡️ ₹3.5)\n"
+            f"🎯 <b>Target 1:</b> <b>+4.0 Points</b> (e.g. ₹6 ➡️ <b>₹10.0</b>)\n"
+            f"🎯 <b>Target 2:</b> <b>+6.0 Points</b> (e.g. ₹6 ➡️ <b>₹12.0</b> 🚀)\n"
+            f"🏆 <b>Target 3:</b> <b>+9.0 Points</b> (e.g. ₹6 ➡️ <b>₹15.0</b> 🔥)\n"
+            f"━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"📊 <b>Index Spot:</b> {best_setup['spot']} (Spot SL: {best_setup['spot_sl']} | Spot T1: {best_setup['spot_t1']})\n"
+            f"📈 <b>Tech:</b> EMA9 {best_setup['ema9']} | EMA15 {best_setup['ema15']} | ADX {best_setup['adx']} | RSI {best_setup['rsi']}\n"
+            f"━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"🛡️ <b>RISK MANAGEMENT (1 Lot = {lot_qty} Qty @ ₹6):</b>\n"
+            f"• <b>1 Lot Capital:</b> ~₹{cap_1lot} | <b>Max Risk:</b> ~₹{risk_1lot}\n"
+            f"• <b>Expected Profit:</b> T1: +₹{t1_prof} | T2: +₹{t2_prof}\n"
+            f"• <b>Pro Rule:</b> ₹10 (T1) hit hote hi 50% book karein & SL Entry (Cost) par lagayein. Saste option ko 45 min se zyada hold na karein."
+        )
+        notify(msg)
 
     if now_ts - state["hb"] > 3 * 3600:
         state["hb"] = now_ts
