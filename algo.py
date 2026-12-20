@@ -1,348 +1,307 @@
 import os
-import sys
 import json
 import time
-import logging
-from pathlib import Path
-from datetime import datetime, timezone, timedelta
-import pyotp
-from SmartApi import SmartConnect
-import yfinance as yf
-import numpy as np
-import pandas as pd
 import requests
+import pandas as pd
+import numpy as np
+import ccxt
+from datetime import datetime, timezone
 
-# ============================================================
-# ANGEL ONE ULTIMATE PRO OPTION BOT
-# ============================================================
+# ================= CONFIGURATION =================
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "YOUR_TELEGRAM_BOT_TOKEN")
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "YOUR_TELEGRAM_CHAT_ID")
 
-BASE_DIR = Path(__file__).resolve().parent
-STATE_FILE = BASE_DIR / "option_bot_state.json"
-SCRIP_MASTER_FILE = BASE_DIR / "scrip_master.json"
+STATE_FILE = "allen_bot_state.json"
+TIMEFRAME = "15m"
+HTF_TIMEFRAME = "1h"
+COOLDOWN_MINUTES = 60
 
-# --- TELEGRAM (Aapki nayi details) ---
-TOKEN = "9204729082:AAH4P9Zw-WkJquhs52n_3kg8XWC_G2SXiaY"
-CHAT_ID = "8614440597"
+RISK_REWARD_T1 = 1.0  # Breakeven / Partial Profit
+RISK_REWARD_T2 = 2.0  # Main Target (1:2 RR)
+RISK_REWARD_T3 = 3.0  # Runner Target (1:3 RR)
 
-# --- ANGEL ONE DETAILS (Aapki details) ---
-ANGEL_API_KEY = "PWteqQyK"
-ANGEL_CLIENT_ID = "J53344693"
-ANGEL_PASSWORD = "1992"
-ANGEL_TOTP_SECRET = "ZU4PXBTI546UV3AKOJSOK2PPTY"
+# CoinDCX & CoinSwitch ke saare popular USDT coins
+# Auto-load ke saath-saath fallback list bhi rakhi hai
+MAX_COINS_TO_SCAN = 120          # Top 120 high-volume coins (timeout se bachne ke liye)
+MIN_24H_VOLUME_USDT = 1_000_000  # Low-volume / dead coins skip karne ke liye
 
-IST = timezone(timedelta(hours=5, minutes=30))
+exchange = ccxt.kucoin({"enableRateLimit": True})
 
-MIN_SCORE = 9.5  
-COOLDOWN_MINUTES = 180 
-MAX_DAILY_LOSSES = 2
-SCAN_INTERVAL = 300 
-LAST_UPDATE_ID = 0
 
-INDICES = {
-    "NIFTY": {"yf": "^NSEI", "step": 50, "lot": 50, "angel_name": "NIFTY"},
-    "BANKNIFTY": {"yf": "^NSEBANK", "step": 100, "lot": 15, "angel_name": "BANKNIFTY"},
-    "SENSEX": {"yf": "^BSESN", "step": 100, "lot": 10, "angel_name": "SENSEX"},
-}
-
-logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
-
-def get_ist_now(): return datetime.now(IST)
-
-def is_indian_market_open():
-    ist = get_ist_now()
-    if ist.weekday() >= 5: return False 
-    mins = ist.hour * 60 + ist.minute
-    return (9 * 60 + 15) <= mins <= (15 * 60 + 30)
-
-# ============================================================
-# ANGEL ONE FUNCTIONS
-# ============================================================
-def get_angel_session():
+# ================= FETCH ALL COINDCX / COINSWITCH COINS =================
+def get_coindcx_coinswitch_symbols():
+    """
+    CoinDCX public API se saare active USDT pairs fetch karta hai
+    (lagbhag wahi saare coins CoinSwitch par bhi available hote hain),
+    phir KuCoin par available high-volume pairs ko filter karke return karta hai.
+    """
+    coindcx_bases = set()
     try:
-        obj = SmartConnect(api_key=ANGEL_API_KEY)
-        totp = pyotp.TOTP(ANGEL_TOTP_SECRET).now()
-        data = obj.generateSession(ANGEL_CLIENT_ID, ANGEL_PASSWORD, totp)
-        if data['status']:
-            return obj
-        else:
-            logging.error(f"Angel Login Failed: {data}")
-            return None
+        resp = requests.get("https://api.coindcx.com/exchange/v1/markets_details", timeout=10)
+        if resp.status_code == 200:
+            for item in resp.json():
+                if item.get("base_currency_short_name") == "USDT" and item.get("status") == "active":
+                    target = item.get("target_currency_short_name")
+                    if target:
+                        coindcx_bases.add(target.upper())
+        print(f"CoinDCX active USDT coins found: {len(coindcx_bases)}")
     except Exception as e:
-        logging.error(f"Angel Connection Error: {e}")
-        return None
+        print(f"CoinDCX API fetch failed, using KuCoin top list: {e}")
 
-def download_scrip_master():
-    try:
-        url = "https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json"
-        res = requests.get(url, timeout=15)
-        if res.status_code == 200:
-            SCRIP_MASTER_FILE.write_text(res.text, encoding="utf-8")
-            return True
-    except Exception as e:
-        logging.error(f"Scrip Master Download Error: {e}")
-    return False
+    # KuCoin markets aur 24h volume fetch karo
+    exchange.load_markets()
+    tickers = exchange.fetch_tickers()
 
-def get_option_token(index_name, strike, opt_type):
-    if not SCRIP_MASTER_FILE.exists():
-        download_scrip_master()
-    try:
-        data = json.loads(SCRIP_MASTER_FILE.read_text(encoding="utf-8"))
-        # Aaj ki date se agla Thursday expiry nikalna
-        today = get_ist_now()
-        days_ahead = 3 - today.weekday()
-        if days_ahead <= 0: days_ahead += 7
-        expiry_date = (today + timedelta(days=days_ahead)).strftime("%d%b%Y").upper()
-        
-        symbol_to_find = f"{index_name}{expiry_date}{strike}{opt_type}"
-        
-        for item in data:
-            if item['symbol'] == symbol_to_find and item['exch_seg'] == 'NFO':
-                return item['token']
-    except Exception as e:
-        logging.error(f"Token Search Error: {e}")
-    return None
+    selected = []
+    for sym, t in tickers.items():
+        if not sym.endswith("/USDT"):
+            continue
+        base = sym.split("/")[0].upper()
+        # Stablecoins / leveraged tokens skip karo
+        if base in {"USDC", "FDUSD", "TUSD", "DAI", "BUSD", "USDD"} or base.endswith(("UP", "DOWN", "3L", "3S", "5L", "5S")):
+            continue
+        # Agar CoinDCX list mil gayi ho toh sirf wahi coins lo
+        if coindcx_bases and base not in coindcx_bases:
+            continue
+        vol = t.get("quoteVolume") or 0
+        if vol >= MIN_24H_VOLUME_USDT:
+            selected.append((sym, vol))
 
-def get_live_premium(angel_obj, token):
-    if not angel_obj or not token: return "N/A"
-    try:
-        res = angel_obj.ltpData("NFO", "", token)
-        if res['status']:
-            return round(res['data']['ltp'], 2)
-    except Exception:
-        pass
-    return "N/A"
+    # Highest volume ke hisaab se sort karke top coins return karo
+    selected.sort(key=lambda x: x[1], reverse=True)
+    symbols = [s for s, _ in selected[:MAX_COINS_TO_SCAN]]
 
-# ============================================================
-# INDICATORS & STRATEGY
-# ============================================================
-def fetch_data(yf_symbol, interval, period="1mo"):
-    try:
-        df = yf.download(yf_symbol, period=period, interval=interval, progress=False, auto_adjust=True)
-        if df is None or df.empty: return None
-        if isinstance(df.columns, pd.MultiIndex): df.columns = df.columns.get_level_values(0)
-        df = df.rename(columns=str.lower)
-        df = df[["open", "high", "low", "close", "volume"]].dropna()
-        if len(df) < 50: return None
-        return df
-    except Exception: return None
+    # Safety fallback agar API down ho
+    if not symbols:
+        symbols = [
+            "BTC/USDT", "ETH/USDT", "SOL/USDT", "BNB/USDT", "XRP/USDT",
+            "ADA/USDT", "DOT/USDT", "NEAR/USDT", "UNI/USDT", "LTC/USDT",
+            "ETC/USDT", "FLOW/USDT", "MINA/USDT", "NEO/USDT", "SUI/USDT",
+            "DOGE/USDT", "SHIB/USDT", "AVAX/USDT", "LINK/USDT", "ATOM/USDT",
+            "MATIC/USDT", "ARB/USDT", "OP/USDT", "APT/USDT", "INJ/USDT",
+            "RUNE/USDT", "AAVE/USDT", "CRV/USDT", "SUSHI/USDT", "COMP/USDT",
+            "GRT/USDT", "SAND/USDT", "MANA/USDT", "EOS/USDT", "ZEC/USDT",
+            "KAVA/USDT", "ZIL/USDT", "LRC/USDT", "EGLD/USDT", "THETA/USDT"
+        ]
+    print(f"Total coins selected for scanning: {len(symbols)}")
+    return symbols
 
-def add_indicators(df):
-    df = df.copy()
-    c, h, l = df["close"], df["high"], df["low"]
-    for period in [9, 20, 50]: df[f"ema{period}"] = c.ewm(span=period, adjust=False).mean()
-    
-    hl2 = (h + l) / 2.0
-    tr = pd.concat([h - l, (h - c.shift()).abs(), (l - c.shift()).abs()], axis=1).max(axis=1)
-    atr = tr.ewm(alpha=1/14, adjust=False).mean()
-    upper_basic, lower_basic = hl2 + (3.0 * atr), hl2 - (3.0 * atr)
-    upper_band, lower_band = upper_basic.copy(), lower_basic.copy()
-    st_dir = pd.Series(1, index=df.index)
-    for i in range(1, len(df)):
-        upper_band.iloc[i] = upper_basic.iloc[i] if (upper_basic.iloc[i] < upper_band.iloc[i - 1] or c.iloc[i - 1] > upper_band.iloc[i - 1]) else upper_band.iloc[i - 1]
-        lower_band.iloc[i] = lower_basic.iloc[i] if (lower_basic.iloc[i] > lower_band.iloc[i - 1] or c.iloc[i - 1] < lower_band.iloc[i - 1]) else lower_band.iloc[i - 1]
-        if st_dir.iloc[i - 1] == 1: st_dir.iloc[i] = -1 if c.iloc[i] < lower_band.iloc[i] else 1
-        else: st_dir.iloc[i] = 1 if c.iloc[i] > upper_band.iloc[i] else -1
-    df["supertrend"] = st_dir
-    df["atr"] = atr
-    
-    delta = c.diff()
-    gain = delta.clip(lower=0).ewm(alpha=1/14, adjust=False).mean()
-    loss = (-delta.clip(upper=0)).ewm(alpha=1/14, adjust=False).mean()
-    df["rsi"] = 100 - (100 / (1 + gain / loss.replace(0, np.nan)))
-    
-    ema12, ema26 = c.ewm(span=12, adjust=False).mean(), c.ewm(span=26, adjust=False).mean()
-    df["macd"] = ema12 - ema26
-    df["macd_signal"] = df["macd"].ewm(span=9, adjust=False).mean()
-    
-    df["bb_mid"] = c.rolling(20).mean()
-    df["bb_std"] = c.rolling(20).std()
-    df["bb_upper"] = df["bb_mid"] + (df["bb_std"] * 2)
-    df["bb_lower"] = df["bb_mid"] - (df["bb_std"] * 2)
-    
-    df["major_res"] = h.rolling(50).max()
-    df["major_sup"] = l.rolling(50).min()
-    return df
 
-def detect_divergence(df):
-    c, rsi = df["close"], df["rsi"]
-    if len(df) < 20: return False, False
-    bull_div = c.iloc[-5] < c.iloc[-10] and rsi.iloc[-5] > rsi.iloc[-10]
-    bear_div = c.iloc[-5] > c.iloc[-10] and rsi.iloc[-5] < rsi.iloc[-10]
-    return bool(bull_div), bool(bear_div)
+# ================= STATE & TELEGRAM =================
+def load_state():
+    if os.path.exists(STATE_FILE):
+        try:
+            with open(STATE_FILE, "r") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {"last_signals": {}}
 
-def get_trend(df):
-    if df is None or len(df) < 50: return "NEUTRAL"
-    c = df.iloc[-1]
-    if c.close > c.ema50 and c.supertrend == 1: return "BULL"
-    if c.close < c.ema50 and c.supertrend == -1: return "BEAR"
-    return "NEUTRAL"
-
-def analyze_index(name, meta):
-    df15 = fetch_data(meta["yf"], "15m", "5d")
-    df1h = fetch_data(meta["yf"], "1h", "1mo")
-    df1d = fetch_data(meta["yf"], "1d", "3mo")
-    if df15 is None or df1h is None or df1d is None: return None
-
-    df15, df1h, df1d = add_indicators(df15), add_indicators(df1h), add_indicators(df1d)
-    trend_1d, trend_1h = get_trend(df1d), get_trend(df1h)
-    if trend_1d == "NEUTRAL" or trend_1d != trend_1h: return None
-
-    c15, p15 = df15.iloc[-1], df15.iloc[-2]
-    if pd.isna(c15.atr) or c15.atr <= 0: return None
-
-    squeeze = (c15.bb_upper - c15.bb_lower) < (c15.atr * 2.5)
-    bull_div, bear_div = detect_divergence(df15)
-    
-    swing_high, swing_low = df15["high"].iloc[-15:-2].max(), df15["low"].iloc[-15:-2].min()
-    bull_sweep = c15.low < swing_low and c15.close > swing_low
-    bear_sweep = c15.high > swing_high and c15.close < swing_high
-
-    direction = None
-    if trend_1d == "BULL" and (bull_sweep or bull_div) and squeeze and c15.macd > c15.macd_signal:
-        direction = "BUY"
-    elif trend_1d == "BEAR" and (bear_sweep or bear_div) and squeeze and c15.macd < c15.macd_signal:
-        direction = "SELL"
-
-    if not direction: return None
-
-    spot = float(c15.close)
-    step = meta["step"]
-    
-    # ATM aur OTM Strike Calculation
-    atm_strike = int(round(spot / step) * step)
-    
-    if direction == "BUY":
-        otm_strike = atm_strike + (step * 4) # 4 step OTM
-        atm_strike = atm_strike + (step * 1) # 1 step ITM (slightly high premium)
-        opt_type = "CE"
-        reversal_wall = float(c15["major_res"]) if not pd.isna(c15["major_res"]) else spot + (3 * c15.atr)
-    else:
-        otm_strike = atm_strike - (step * 4)
-        atm_strike = atm_strike - (step * 1)
-        opt_type = "PE"
-        reversal_wall = float(c15["major_sup"]) if not pd.isna(c15["major_sup"]) else spot - (3 * c15.atr)
-
-    if direction == "BUY":
-        t1 = spot + (1.5 * c15.atr)
-        t2 = min(spot + (2.5 * c15.atr), reversal_wall - (0.2 * c15.atr))
-        sl = spot - (1.2 * c15.atr)
-    else:
-        t1 = spot - (1.5 * c15.atr)
-        t2 = max(spot - (2.5 * c15.atr), reversal_wall + (0.2 * c15.atr))
-        sl = spot + (1.2 * c15.atr)
-
-    return {
-        "index": name, "direction": direction, "spot": round(spot, 2),
-        "otm_strike": otm_strike, "atm_strike": atm_strike, "opt_type": opt_type,
-        "sl": round(sl, 2), "t1": round(t1, 2), "t2": round(t2, 2),
-        "reversal_wall": round(reversal_wall, 2), "rsi": round(c15.rsi, 2), "score": 9.8,
-        "sweep": "Liquidity Sweep" if (bull_sweep or bear_sweep) else "Divergence"
-    }
-
-def check_telegram_commands(state):
-    global LAST_UPDATE_ID
-    if not TOKEN: return
-    try:
-        url = f"https://api.telegram.org/bot{TOKEN}/getUpdates?offset={LAST_UPDATE_ID + 1}&timeout=1"
-        res = requests.get(url, timeout=5).json()
-        if not res.get("ok") or not res.get("result"): return
-        for update in res["result"]:
-            LAST_UPDATE_ID = update["update_id"]
-            text = update.get("message", {}).get("text", "").strip().lower()
-            if text == "/status":
-                msg = f"📊 <b>ANGEL PRO BOT STATUS</b>\n\n"
-                msg += f"🟢 <b>Status:</b> Active\n"
-                msg += f"📈 <b>Today's Signals:</b> {state['total_signals']}\n"
-                msg += f"⚠️ <b>Today's SL:</b> {state['daily_losses']}/{MAX_DAILY_LOSSES}\n"
-                telegram(msg)
-    except Exception: pass
-
-def telegram(message):
-    print(message)
-    if not TOKEN or not CHAT_ID: return
-    try:
-        requests.post(f"https://api.telegram.org/bot{TOKEN}/sendMessage", json={"chat_id": CHAT_ID, "text": message, "parse_mode": "HTML"}, timeout=15)
-    except Exception as exc: logging.error("Telegram error: %s", exc)
-
-def run_scan(state):
-    check_telegram_commands(state)
-    if not is_indian_market_open() or state["daily_losses"] >= MAX_DAILY_LOSSES: return
-
-    # Angel Login
-    angel_obj = get_angel_session()
-    if not angel_obj:
-        logging.error("Angel Login Failed. Skipping scan.")
-        return
-
-    for name, meta in INDICES.items():
-        signal = analyze_index(name, meta)
-        if signal:
-            if time.time() - state["cooldowns"].get(name, 0) < COOLDOWN_MINUTES * 60: continue
-            
-            # Fetch Live Premiums using Angel One
-            otm_token = get_option_token(meta["angel_name"], signal['otm_strike'], signal['opt_type'])
-            atm_token = get_option_token(meta["angel_name"], signal['atm_strike'], signal['opt_type'])
-            
-            otm_ltp = get_live_premium(angel_obj, otm_token)
-            atm_ltp = get_live_premium(angel_obj, atm_token)
-
-            state["cooldowns"][name] = time.time()
-            state["total_signals"] += 1
-            
-            action_text = "BUY (CALL)" if signal["direction"] == "BUY" else "BUY (PUT)"
-            emoji = "🟢" if signal["direction"] == "BUY" else "🔴"
-            
-            msg = (
-                f"{emoji} <b>ANGEL ONE LIVE OPTION SIGNAL</b>\n\n"
-                f"📊 Index: <b>{name}</b>\n"
-                f"📈 Action: <b>{action_text}</b>\n"
-                f"⭐ Accuracy: <b>{signal['score']}/10</b> | Trend: <b>{signal['direction']}</b>\n\n"
-                f"🎯 <b>Live Premium Options:</b>\n"
-                f"1️⃣ <b>OTM (Sasta):</b> {signal['otm_strike']} {signal['opt_type']} (LTP: ₹{otm_ltp})\n"
-                f"2️⃣ <b>ATM (Confirm):</b> {signal['atm_strike']} {signal['opt_type']} (LTP: ₹{atm_ltp})\n\n"
-                f"📍 Spot Entry: <b>{signal['spot']}</b>\n"
-                f"🛡️ Spot SL: <b>{signal['sl']}</b>\n"
-                f"⚡ Spot T1: <b>{signal['t1']}</b> | ✅ Spot T2: <b>{signal['t2']}</b>\n"
-                f"🚧 <b>REVERSAL ZONE:</b> <b>{signal['reversal_wall']}</b>\n\n"
-                f"📐 Trigger: <b>{signal['sweep']} + Squeeze + MACD</b>\n"
-                f"💡 <i>Aapke budget ke hisaab se strike chunein aur Angel One app se trade lagayein.</i>"
-            )
-            telegram(msg)
 
 def save_state(state):
-    temp = STATE_FILE.with_suffix(".tmp")
-    temp.write_text(json.dumps(state, indent=2, default=str), encoding="utf-8")
-    temp.replace(STATE_FILE)
+    with open(STATE_FILE, "w") as f:
+        json.dump(state, f, indent=2)
 
-def load_state():
-    if not STATE_FILE.exists(): return {"date": get_ist_now().strftime("%Y-%m-%d"), "daily_losses": 0, "total_signals": 0, "cooldowns": {}}
+
+def send_telegram(message):
+    if not TELEGRAM_BOT_TOKEN or "YOUR_" in TELEGRAM_BOT_TOKEN:
+        print(message)
+        return
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    payload = {"chat_id": TELEGRAM_CHAT_ID, "text": message, "parse_mode": "HTML"}
     try:
-        state = json.loads(STATE_FILE.read_text(encoding="utf-8"))
-        if state.get("date") != get_ist_now().strftime("%Y-%m-%d"):
-            state["date"] = get_ist_now().strftime("%Y-%m-%d")
-            state["daily_losses"] = 0
-        return state
-    except Exception: return {"date": get_ist_now().strftime("%Y-%m-%d"), "daily_losses": 0, "total_signals": 0, "cooldowns": {}}
+        requests.post(url, json=payload, timeout=10)
+    except Exception as e:
+        print(f"Telegram error: {e}")
+
+
+# ================= DATA & INDICATORS =================
+def fetch_ohlcv(symbol, timeframe=TIMEFRAME, limit=150):
+    bars = exchange.fetch_ohlcv(symbol, timeframe=timeframe, limit=limit)
+    df = pd.DataFrame(bars, columns=["timestamp", "open", "high", "low", "close", "volume"])
+    df["ema9"] = df["close"].ewm(span=9, adjust=False).mean()
+    df["ema15"] = df["close"].ewm(span=15, adjust=False).mean()
+    df["ema50"] = df["close"].ewm(span=50, adjust=False).mean()
+    df["vol_ma20"] = df["volume"].rolling(20).mean()
+
+    typical_price = (df["high"] + df["low"] + df["close"]) / 3
+    df["vwap"] = (typical_price * df["volume"]).rolling(96, min_periods=1).sum() / df["volume"].rolling(96, min_periods=1).sum()
+
+    tr = pd.concat([
+        df["high"] - df["low"],
+        (df["high"] - df["close"].shift()).abs(),
+        (df["low"] - df["close"].shift()).abs()
+    ], axis=1).max(axis=1)
+    df["atr"] = tr.rolling(14).mean()
+    return df
+
+
+def get_poc_level(df, lookback=60, bins=20):
+    recent = df.iloc[-lookback:]
+    hist, bin_edges = np.histogram(recent["close"], bins=bins, weights=recent["volume"])
+    max_idx = np.argmax(hist)
+    return (bin_edges[max_idx] + bin_edges[max_idx + 1]) / 2
+
+
+# ================= PATTERN DETECTION =================
+def candle_metrics(c):
+    body = abs(c["close"] - c["open"])
+    rng = max(c["high"] - c["low"], 1e-9)
+    upper_wick = c["high"] - max(c["open"], c["close"])
+    lower_wick = min(c["open"], c["close"]) - c["low"]
+    return body, rng, upper_wick, lower_wick
+
+
+def detect_bullish_setup(df):
+    c1, c2, c3 = df.iloc[-4], df.iloc[-3], df.iloc[-2]
+    b1, r1, _, _ = candle_metrics(c1)
+    b2, r2, uw2, lw2 = candle_metrics(c2)
+    b3, r3, _, _ = candle_metrics(c3)
+
+    bull_confirm = c3["close"] > c3["open"] and c3["close"] > c2["high"]
+
+    if lw2 >= 2 * b2 and uw2 <= 0.35 * r2 and bull_confirm:
+        return "Hammer / Bullish Pin Bar", min(c2["low"], c3["low"])
+
+    if c1["close"] < c1["open"] and c2["close"] > c2["open"]:
+        if c2["open"] <= c1["close"] and c2["close"] >= c1["open"] and c3["close"] > c2["open"]:
+            return "Bullish Engulfing", min(c1["low"], c2["low"])
+
+    if c1["close"] < c1["open"] and b1 > 0.5 * r1 and b2 < 0.35 * r2:
+        if c3["close"] > c3["open"] and c3["close"] > (c1["open"] + c1["close"]) / 2:
+            return "Morning Star", min(c1["low"], c2["low"], c3["low"])
+
+    if c1["close"] < c1["open"] and c3["close"] > c1["open"] and b3 > 0.5 * r3:
+        return "Strong Bullish Confirmation (Above Open)", min(c1["low"], c2["low"])
+
+    return None, None
+
+
+def detect_bearish_setup(df):
+    c1, c2, c3 = df.iloc[-4], df.iloc[-3], df.iloc[-2]
+    b1, r1, _, _ = candle_metrics(c1)
+    b2, r2, uw2, lw2 = candle_metrics(c2)
+
+    bear_confirm = c3["close"] < c3["open"] and c3["close"] < c2["low"]
+
+    if uw2 >= 2 * b2 and lw2 <= 0.35 * r2 and bear_confirm:
+        return "Shooting Star / Bearish Pin Bar", max(c2["high"], c3["high"])
+
+    if c1["close"] > c1["open"] and c2["close"] < c2["open"]:
+        if c2["open"] >= c1["close"] and c2["close"] <= c1["open"] and bear_confirm:
+            return "Bearish Engulfing", max(c1["high"], c2["high"])
+
+    if c1["close"] > c1["open"] and b1 > 0.5 * r1 and b2 < 0.35 * r2:
+        if c3["close"] < c3["open"] and c3["close"] < (c1["open"] + c1["close"]) / 2:
+            return "Evening Star", max(c1["high"], c2["high"], c3["high"])
+
+    return None, None
+
+
+def detect_order_block_zone(df, side):
+    recent = df.iloc[-25:-2]
+    if side == "BUY":
+        for i in range(len(recent) - 3, 2, -1):
+            c = recent.iloc[i]
+            nxt = recent.iloc[i + 1]
+            if c["close"] < c["open"] and (nxt["close"] - nxt["open"]) > 1.5 * recent["atr"].iloc[i]:
+                return c["low"], c["high"]
+    else:
+        for i in range(len(recent) - 3, 2, -1):
+            c = recent.iloc[i]
+            nxt = recent.iloc[i + 1]
+            if c["close"] > c["open"] and (nxt["open"] - nxt["close"]) > 1.5 * recent["atr"].iloc[i]:
+                return c["low"], c["high"]
+    return None, None
+
+
+# ================= SCANNER =================
+def scan_symbol(symbol, state):
+    now = time.time()
+    if (now - state["last_signals"].get(symbol, 0)) < COOLDOWN_MINUTES * 60:
+        return
+
+    df = fetch_ohlcv(symbol, TIMEFRAME, limit=150)
+    htf = fetch_ohlcv(symbol, HTF_TIMEFRAME, limit=100)
+
+    c = df.iloc[-2]
+    price = c["close"]
+    atr = c["atr"]
+    if pd.isna(atr) or atr == 0:
+        return
+
+    ema_bull = c["ema9"] > c["ema15"] and htf.iloc[-2]["close"] > htf.iloc[-2]["ema50"]
+    ema_bear = c["ema9"] < c["ema15"] and htf.iloc[-2]["close"] < htf.iloc[-2]["ema50"]
+    above_vwap = price > c["vwap"]
+    below_vwap = price < c["vwap"]
+    high_vol = c["volume"] > c["vol_ma20"]
+    poc = get_poc_level(df)
+
+    # ---------- BUY ----------
+    pattern, sl_anchor = detect_bullish_setup(df)
+    if pattern and ema_bull and above_vwap and high_vol:
+        ob_low, ob_high = detect_order_block_zone(df, "BUY")
+        sl = sl_anchor - (0.3 * atr)
+        risk = price - sl
+        if risk > 0:
+            ob_txt = f"{ob_low:.6g} - {ob_high:.6g}" if ob_low else "Support Zone"
+            msg = (
+                f"🟢 <b>BUY SIGNAL (COINDCX / COINSWITCH)</b>\n"
+                f"<b>Pair:</b> {symbol} ({TIMEFRAME})\n"
+                f"<b>Setup:</b> {pattern}\n"
+                f"<b>Trend:</b> 9 EMA > 15 EMA | Above VWAP | HTF Bullish\n"
+                f"<b>Key Zone:</b> OB {ob_txt} | POC: {poc:.6g}\n"
+                f"━━━━━━━━━━━━━━━━━━\n"
+                f"📍 <b>Entry:</b> {price:.6g}\n"
+                f"🛑 <b>Stop Loss:</b> {sl:.6g}\n"
+                f"🎯 <b>T1 (1R - Move SL to BE):</b> {price + risk * RISK_REWARD_T1:.6g}\n"
+                f"🎯 <b>T2 (1:2 RR):</b> {price + risk * RISK_REWARD_T2:.6g}\n"
+                f"🎯 <b>T3 (1:3 RR):</b> {price + risk * RISK_REWARD_T3:.6g}\n"
+                f"━━━━━━━━━━━━━━━━━━\n"
+                f"⚠️ <i>Risk only 1-2% capital per trade.</i>"
+            )
+            send_telegram(msg)
+            state["last_signals"][symbol] = now
+            return
+
+    # ---------- SELL ----------
+    pattern, sl_anchor = detect_bearish_setup(df)
+    if pattern and ema_bear and below_vwap and high_vol:
+        ob_low, ob_high = detect_order_block_zone(df, "SELL")
+        sl = sl_anchor + (0.3 * atr)
+        risk = sl - price
+        if risk > 0:
+            ob_txt = f"{ob_low:.6g} - {ob_high:.6g}" if ob_low else "Resistance Zone"
+            msg = (
+                f"🔴 <b>SELL SIGNAL (COINDCX / COINSWITCH)</b>\n"
+                f"<b>Pair:</b> {symbol} ({TIMEFRAME})\n"
+                f"<b>Setup:</b> {pattern}\n"
+                f"<b>Trend:</b> 9 EMA < 15 EMA | Below VWAP | HTF Bearish\n"
+                f"<b>Key Zone:</b> OB {ob_txt} | POC: {poc:.6g}\n"
+                f"━━━━━━━━━━━━━━━━━━\n"
+                f"📍 <b>Entry:</b> {price:.6g}\n"
+                f"🛑 <b>Stop Loss:</b> {sl:.6g}\n"
+                f"🎯 <b>T1 (1R - Move SL to BE):</b> {price - risk * RISK_REWARD_T1:.6g}\n"
+                f"🎯 <b>T2 (1:2 RR):</b> {price - risk * RISK_REWARD_T2:.6g}\n"
+                f"🎯 <b>T3 (1:3 RR):</b> {price - risk * RISK_REWARD_T3:.6g}\n"
+                f"━━━━━━━━━━━━━━━━━━\n"
+                f"⚠️ <i>Risk only 1-2% capital per trade.</i>"
+            )
+            send_telegram(msg)
+            state["last_signals"][symbol] = now
+
 
 def main():
+    print(f"[{datetime.now(timezone.utc)}] Fetching CoinDCX/CoinSwitch coin list...")
+    symbols = get_coindcx_coinswitch_symbols()
     state = load_state()
-    if "--once" in sys.argv:
-        run_scan(state)
-        save_state(state)
-        return
-    if "--loop" in sys.argv:
-        telegram("🚀 <b>ANGEL ONE ULTIMATE PRO STARTED</b>\nLive Premium Data Activated.\nType /status for status.")
-        start_time = time.time()
-        while time.time() - start_time < 840:
-            try:
-                run_scan(state)
-                save_state(state)
-                time.sleep(SCAN_INTERVAL)
-            except KeyboardInterrupt: break
-            except Exception as e: 
-                logging.error(f"Error: {e}")
-                time.sleep(30)
-        return
+    for sym in symbols:
+        try:
+            scan_symbol(sym, state)
+        except Exception as e:
+            print(f"Error scanning {sym}: {e}")
+    save_state(state)
+
 
 if __name__ == "__main__":
     main()
