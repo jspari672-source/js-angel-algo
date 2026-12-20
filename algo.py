@@ -8,8 +8,8 @@ import ccxt
 from datetime import datetime, timezone
 
 # ================= CONFIGURATION =================
-TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "9204729082:AAH4P9Zw-WkJquhs52n_3kg8XWC_G2SXiaY")
-TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "8614440597")
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN") or "9204729082:AAH4P9Zw-WkJquhs52n_3kg8XWC_G2SXiaY"
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID") or "8614440597"
 
 STATE_FILE = "allen_bot_state.json"
 TIMEFRAME = "15m"
@@ -110,7 +110,11 @@ def send_telegram(message):
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
     payload = {"chat_id": TELEGRAM_CHAT_ID, "text": message, "parse_mode": "HTML"}
     try:
-        requests.post(url, json=payload, timeout=10)
+        r = requests.post(url, json=payload, timeout=10)
+        if r.status_code != 200:
+            print(f"Telegram API Error ({r.status_code}): {r.text}")
+        else:
+            print("Telegram message sent!")
     except Exception as e:
         print(f"Telegram error: {e}")
 
