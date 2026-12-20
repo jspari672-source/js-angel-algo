@@ -1,15 +1,15 @@
-name: JS Options Pro Live
+name: Allen Crypto SMC Bot 24x7
 
 on:
   schedule:
-    - cron: '*/5 * * * 1-5'
+    - cron: '*/15 * * * *'
   workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
-  run-angel:
+  run-algo:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -23,18 +23,17 @@ jobs:
           python-version: '3.10'
 
       - name: Install dependencies
-        run: pip install yfinance pandas numpy requests smartapi-python pyotp logzero websocket-client
+        run: pip install requests pandas numpy ccxt
 
-      - name: Run Options Pro Bot (Continuous 4 Mins)
-        run: |
-          python option_bot.py --loop &
-          BOT_PID=$!
-          sleep 240
-          kill $BOT_PID || true
+      - name: Run Crypto SMC Bot
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python algo.py
 
       - name: Save State
         run: |
           git config --local user.email "action@github.com"
           git config --local user.name "GitHub Action"
-          git add option_bot_state.json || true
+          git add allen_bot_state.json || true
           git diff --quiet && git diff --staged --quiet || (git commit -m "Update state [skip ci]" && git pull --rebase && git push)
