@@ -8,8 +8,8 @@ import ccxt
 from datetime import datetime, timezone
 
 # ================= CONFIGURATION =================
-TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "9204729082:AAH4P9Zw-WkJquhs52n_3kg8XWC_G2SXiaY")
-TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "8614440597")
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "9204729082:AAH4P9Zw-WkJquhs52n_3kg8XWC_G2SXiaY"
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "8614440597"
 
 STATE_FILE = "allen_bot_state.json"
 TIMEFRAME = "15m"
