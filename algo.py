@@ -23,7 +23,7 @@ RISK_REWARD_T3 = 3.0  # Runner Target (1:3 RR)
 # CoinDCX & CoinSwitch ke saare popular USDT coins
 # Auto-load ke saath-saath fallback list bhi rakhi hai
 MAX_COINS_TO_SCAN = 120          # Top 120 high-volume coins (timeout se bachne ke liye)
-MIN_24H_VOLUME_USDT = 1_000_000  # Low-volume / dead coins skip karne ke liye
+MIN_24H_VOLUME_USDT = 200_000  # Low-volume / dead coins skip karne ke liye
 
 exchange = ccxt.kucoin({"enableRateLimit": True})
 
