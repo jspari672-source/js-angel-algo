@@ -110,7 +110,8 @@ def send_telegram(message):
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
     payload = {"chat_id": TELEGRAM_CHAT_ID, "text": message, "parse_mode": "HTML"}
     try:
-        requests.post(url, json=payload, timeout=10)
+        r = requests.post(url, json=payload, timeout=10)
+        print(f"Telegram status: {r.status_code} | {r.text}")
     except Exception as e:
         print(f"Telegram error: {e}")
 
@@ -219,7 +220,7 @@ def detect_order_block_zone(df, side):
 def scan_symbol(symbol, state):
     now = time.time()
     if (now - state["last_signals"].get(symbol, 0)) < COOLDOWN_MINUTES * 60:
-        return
+        return False
 
     df = fetch_ohlcv(symbol, TIMEFRAME, limit=150)
     htf = fetch_ohlcv(symbol, HTF_TIMEFRAME, limit=100)
@@ -228,7 +229,7 @@ def scan_symbol(symbol, state):
     price = c["close"]
     atr = c["atr"]
     if pd.isna(atr) or atr == 0:
-        return
+        return False
 
     ema_bull = c["ema9"] > c["ema15"] and htf.iloc[-2]["close"] > htf.iloc[-2]["ema50"]
     ema_bear = c["ema9"] < c["ema15"] and htf.iloc[-2]["close"] < htf.iloc[-2]["ema50"]
@@ -262,7 +263,7 @@ def scan_symbol(symbol, state):
             )
             send_telegram(msg)
             state["last_signals"][symbol] = now
-            return
+            return True
 
     # ---------- SELL ----------
     pattern, sl_anchor = detect_bearish_setup(df)
@@ -289,18 +290,26 @@ def scan_symbol(symbol, state):
             )
             send_telegram(msg)
             state["last_signals"][symbol] = now
+            return True
+
+    return False
 
 
 def main():
     print(f"[{datetime.now(timezone.utc)}] Fetching CoinDCX/CoinSwitch coin list...")
     symbols = get_coindcx_coinswitch_symbols()
     state = load_state()
+    signals_sent = 0
     for sym in symbols:
         try:
-            scan_symbol(sym, state)
+            if scan_symbol(sym, state):
+                signals_sent += 1
         except Exception as e:
             print(f"Error scanning {sym}: {e}")
     save_state(state)
+
+    if signals_sent == 0:
+        send_telegram(f"✅ <b>Allen Bot Active</b>\nScanned {len(symbols)} coins.\nNo signal matched right now.")
 
 
 if __name__ == "__main__":
